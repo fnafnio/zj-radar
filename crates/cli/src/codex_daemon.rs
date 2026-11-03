@@ -12,6 +12,7 @@
 /// How many ancestors to inspect. Codex spawns a hook as `$SHELL -lc <cmd>`,
 /// so the runner is the parent (the shell exec'd us) or the grandparent;
 /// the slack covers a wrapper script in between.
+#[cfg(unix)]
 const MAX_ANCESTORS: usize = 4;
 
 /// Pure: classify one ancestor by its argv (space-joined, as `ps` prints
@@ -36,6 +37,7 @@ pub(crate) fn classify_ancestor(args: &str) -> Option<bool> {
 /// particular pane)? Walks up to [`MAX_ANCESTORS`] parents and answers at the
 /// first Codex process; false when there is none (a legacy wrapper, a manual
 /// `notify codex` from a shell) — the env is then trusted as before.
+#[cfg(unix)]
 pub(crate) fn hook_runs_in_app_server() -> bool {
     let mut pid = std::os::unix::process::parent_id();
     for _ in 0..MAX_ANCESTORS {
@@ -50,6 +52,11 @@ pub(crate) fn hook_runs_in_app_server() -> bool {
         }
         pid = ppid;
     }
+    false
+}
+
+#[cfg(not(unix))]
+pub(crate) fn hook_runs_in_app_server() -> bool {
     false
 }
 

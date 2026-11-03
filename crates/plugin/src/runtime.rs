@@ -1674,13 +1674,14 @@ impl PluginRuntime {
     /// an attention edge has landed that a settle tick hasn't carried yet. Reads
     /// the exact baseline [`notify_effects`](Self::notify_effects) advances, so it
     /// goes quiet precisely when the deferred recede + notify are done.
-    /// The configured `notify_command` argv (empty = built-in dispatch).
-    pub fn notify_command(&self) -> &[String] {
-        &self.config.notify_command
-    }
-
     fn has_unsettled_notifications(&self) -> bool {
         crate::notify_rules::status_map(&self.radar.notify_views()) != self.notify_prev
+    }
+
+    /// The configured `notify_command` argv (empty = built-in dispatch).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn notify_command(&self) -> &[String] {
+        &self.config.notify_command
     }
 
     /// Diff observable pane statuses against `notify_prev` and emit `Effect::Notify`

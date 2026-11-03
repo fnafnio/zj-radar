@@ -168,15 +168,24 @@ pub fn unix_now() -> u64 {
 /// on Linux that is the plugin's `/tmp/zj-radar` session-file root, whose
 /// presence scans read the directory.
 pub(crate) fn state_dir() -> Option<PathBuf> {
-    let uid = current_uid()?;
-    let dir = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir).join(format!("zj-radar-dedup-{uid}"));
-    private_dir(&dir, uid).then_some(dir)
+    #[cfg(unix)]
+    {
+        let uid = current_uid()?;
+        let dir = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir).join(format!("zj-radar-dedup-{uid}"));
+        private_dir(&dir, uid).then_some(dir)
+    }
+
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 /// This process's (effective) uid without a libc dependency: `/proc/self` is
 /// owned by it on Linux; without procfs (macOS) the home dir's owner is the
 /// std-only proxy. A wrong answer can only fail into "dedup off" —
 /// [`private_dir`] then rejects the dir as foreign.
+#[cfg(unix)]
 fn current_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata("/proc/self").ok().or_else(|| std::fs::metadata(dirs::home_dir()?).ok()).map(|m| m.uid())
@@ -186,6 +195,7 @@ fn current_uid() -> Option<u32> {
 /// directory (`lstat`: a symlink is rejected, never followed), owned by
 /// `uid`, with no group/other permission bits. Anything else — including a
 /// dir another user pre-created in a shared `/tmp` — means dedup is off.
+#[cfg(unix)]
 fn private_dir(dir: &Path, uid: u32) -> bool {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let _ = std::fs::DirBuilder::new().mode(0o700).create(dir);
