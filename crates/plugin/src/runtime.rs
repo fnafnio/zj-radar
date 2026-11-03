@@ -505,8 +505,11 @@ pub(crate) struct PluginRuntime {
     /// Zellij told this instance its tab is off-screen (`Event::Visible(false)`
     /// — sent on tab switch, tab close, layout apply, and client detach;
     /// never at load, so a fresh instance counts as visible). Hidden gates
-    /// exactly one thing: the paint (>95% of a tick's interpreter cost, and
-    /// nobody sees it). State keeps ticking at full cadence — the stores'
+    /// two things: the paint (>95% of a tick's interpreter cost, and nobody
+    /// sees it), and the `cmd.v1` verbs (see `control`: every tab's rail
+    /// receives each command, and a hidden rail's frozen `tabs` still mark
+    /// its own tab active, so letting it act would race the visible rail's
+    /// `SwitchTab` with a wrong one). State keeps ticking at full cadence — the stores'
     /// grace clocks count ticks, so a slowed instance would drift from its
     /// siblings until reveal. `Visible(true)` repaints the skipped frame.
     /// Zellij 0.44 routes `TabUpdate`/`PaneUpdate` to the plugins in a
@@ -572,12 +575,12 @@ impl std::hash::Hasher for FxHasher {
     fn write(&mut self, bytes: &[u8]) {
         // Length first, so zero-padded tails and chunk boundaries can't alias.
         self.add(bytes.len() as u64);
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
-            self.add(u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for c in chunks {
+            self.add(u64::from_le_bytes(*c));
         }
         let mut tail = 0u64;
-        for (i, b) in chunks.remainder().iter().enumerate() {
+        for (i, b) in remainder.iter().enumerate() {
             tail |= u64::from(*b) << (8 * i);
         }
         self.add(tail);
@@ -1060,8 +1063,22 @@ impl PluginRuntime {
     /// (see `timer`), not an immediate effect here. Inert until permission is
     /// granted, mirroring `mouse_click`: session switching is
     /// `ChangeApplicationState` territory, same as `SwitchTab`.
+    ///
+    /// Also inert on a hidden rail. A keybind's `MessagePlugin` and
+    /// `zellij action pipe` reach EVERY tab's rail instance, but only the
+    /// visible one's view is current: `TabUpdate` reaches the active tab's
+    /// plugins only, so a hidden rail's `tabs` still mark its own tab active
+    /// and it would vote for the attention tab after *its* tab — Zellij
+    /// applies each `SwitchTab` in arrival order, the last one wins (#89).
+    /// The session verbs are gated the same way so one press moves one
+    /// cycle selection and commits one `SwitchSession`, not one per tab. A
+    /// rail that was never shown counts as visible but has no tabs, so the
+    /// attention verbs already resolve to nothing there. Two clients on
+    /// different tabs each have a visible rail, and `PipeSource::Keybind`
+    /// names no client, so a press can still move the other client: no
+    /// plugin-side signal tells the rails apart.
     pub(crate) fn control(&mut self, verb: Verb) -> Outcome {
-        if !self.permission.granted() {
+        if !self.permission.granted() || self.hidden {
             return Outcome::none();
         }
         let dir = match verb {
@@ -1392,18 +1409,22 @@ impl PluginRuntime {
         self.project(vec![], change, crate::clock::now_epoch_s())
     }
 
+    /// The ledger the rail draws: empty when `ledger false`. The ring is still
+    /// recorded and persisted, so flipping it back on shows history.
+    fn shown_ledger(&self) -> std::rc::Rc<Vec<crate::rollup::LedgerLine>> {
+        if self.config.ledger {
+            self.radar.ledger_lines()
+        } else {
+            Default::default()
+        }
+    }
+
     /// The content-derived inputs a `render()` at this instant would draw
     /// from — everything except geometry and the wall-clock animation frame.
     /// `rows()` and `ledger_lines()` are memoized on the radar generation, so
     /// consulting this per event costs a compare, not a rollup.
     fn current_render_key(&self) -> RenderKey {
-        (
-            self.radar.rows(self.tick),
-            self.radar.ledger_lines(),
-            self.sessions.badge(),
-            self.theme.clone(),
-            self.shown_mode(),
-        )
+        (self.radar.rows(self.tick), self.shown_ledger(), self.sessions.badge(), self.theme.clone(), self.shown_mode())
     }
 
     /// The `RenderOpts` a paint at `width`×`height` would use right now — the
@@ -1432,7 +1453,7 @@ impl PluginRuntime {
     pub(crate) fn render(&mut self, rows: usize, cols: usize) -> String {
         self.last_render_height = rows;
         let tabrows = self.build_rows();
-        let ledger = self.radar.ledger_lines();
+        let ledger = self.shown_ledger();
         let opts = self.render_opts(cols, rows);
         // Stamp the render gate's baseline from the very values this pass
         // draws — the key IS what's on screen, by construction (`project`
@@ -1441,7 +1462,7 @@ impl PluginRuntime {
             Some((tabrows.clone(), ledger.clone(), opts.badge.clone(), self.theme.clone(), opts.mode));
         let rail = if !self.permission.granted() {
             render::needs_permission(&opts, self.config.grant_hint)
-        } else if tabrows.is_empty() && self.radar.ledger_is_empty() && !opts.shows_peer_tree() {
+        } else if tabrows.is_empty() && ledger.is_empty() && !opts.shows_peer_tree() {
             render::onboarding(&opts)
         } else {
             render::render_rail(&tabrows, &ledger, &opts)
@@ -1462,7 +1483,7 @@ impl PluginRuntime {
     pub(crate) fn natural_height(&self, cols: usize) -> usize {
         let tabrows = self.build_rows();
         let opts = self.render_opts(cols, usize::MAX / 2);
-        render::body_line_count(&tabrows, &self.radar.ledger_lines(), &opts)
+        render::body_line_count(&tabrows, &self.shown_ledger(), &opts)
     }
 
     /// Test-only: force the in-flight `Requesting` state without driving the
