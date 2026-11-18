@@ -153,14 +153,20 @@ fn resolve_sh() -> String {
 /// even if the spawner dies first. `resolve_sh` finds Git for Windows' POSIX
 /// shell when its bare name is not available on PATH.
 pub fn self_limiting_pipe_argv(payload: &str, timeout_secs: u64) -> Vec<String> {
+    self_limiting_pipe_argv_to(STATUS_PIPE_NAME, payload, timeout_secs)
+}
+
+/// [`self_limiting_pipe_argv`] for a named pipe other than the status pipe
+/// (the shell hook's `zj_radar.exit.v1`). Same subtree, same guarantees.
+pub fn self_limiting_pipe_argv_to(pipe_name: &str, payload: &str, timeout_secs: u64) -> Vec<String> {
     vec![
         resolve_sh(),
         "-c".to_string(),
         SELF_LIMITING_SEND.to_string(),
-        "zj-radar-pipe".to_string(),  // $0 — a label for ps output
-        timeout_secs.to_string(),     // $1
-        STATUS_PIPE_NAME.to_string(), // $2
-        payload.to_string(),          // $3
+        "zj-radar-pipe".to_string(), // $0 — a label for ps output
+        timeout_secs.to_string(),    // $1
+        pipe_name.to_string(),       // $2
+        payload.to_string(),         // $3
     ]
 }
 

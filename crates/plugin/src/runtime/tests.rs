@@ -1852,6 +1852,92 @@ fn focused_done_emits_no_notify_effect() {
     );
 }
 
+/// The lib.rs glue for the two focus-related effects, against real files:
+/// `PublishFocus` writes the shared focus, and `Notify` re-checks it before
+/// the claim election. Returns the keys this instance dispatched.
+fn apply_notify_effects(files: &crate::session_files::SessionFiles, out: Outcome) -> Vec<String> {
+    let mut dispatched = Vec::new();
+    for effect in out.effects {
+        match effect {
+            Effect::PublishFocus { pane_id } => files.publish_focus(pane_id),
+            Effect::Notify { key, unless_focused, .. } => {
+                let focused = unless_focused.is_some_and(|id| files.shared_focus() == Some(id));
+                if !focused && files.claim_notification(&key) {
+                    dispatched.push(key);
+                }
+            }
+            _ => {}
+        }
+    }
+    dispatched
+}
+
+/// Two rails in one session (#97): tab 1's rail was active with pane 9
+/// focused, then the user went to tab 0 and focused `focus_in_tab_0`. Pane 5
+/// in tab 0 finishes; each rail's settle tick runs, the hidden one first.
+/// Returns what each dispatched.
+fn done_with_a_hidden_sibling(focus_in_tab_0: u32) -> (Vec<String>, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let hidden_files = crate::session_files::SessionFiles::open_for_test(dir.path(), 1, 100);
+    let active_files = crate::session_files::SessionFiles::open_for_test(dir.path(), 2, 100);
+    let focused = |id| TerminalPane { id, focused_in_tab: true, ..Default::default() };
+    let panes = |f0: u32| {
+        let tab0 = [5, 6].map(|id| if id == f0 { focused(id) } else { pane(id) }).to_vec();
+        manifest(HashMap::from([(0, tab0), (1, vec![focused(9)])]))
+    };
+
+    let mut hidden = runtime_with_granted_permission();
+    hidden.own_plugin_tab_changed(Some(1));
+    hidden.tabs_changed(vec![tab(0, "a", false), tab(1, "b", true)]);
+    apply_notify_effects(&hidden_files, hidden.panes_changed(panes(5)));
+    hidden.visibility_changed(false);
+
+    let mut active = runtime_with_granted_permission();
+    active.own_plugin_tab_changed(Some(0));
+    active.tabs_changed(vec![tab(0, "a", true), tab(1, "b", false)]);
+    apply_notify_effects(&active_files, active.panes_changed(panes(focus_in_tab_0)));
+    assert_eq!(active.radar.last_focused(), Some(focus_in_tab_0), "setup");
+    assert_eq!(hidden.radar.last_focused(), Some(9), "setup: the hidden rail's focus is frozen");
+
+    for rt in [&mut hidden, &mut active] {
+        rt.status_pipe(&payload_json(5, "running"));
+        rt.timer_fast(PermissionProbe::default());
+        rt.status_pipe(&payload_json(5, "done"));
+    }
+    let from_hidden = apply_notify_effects(&hidden_files, hidden.timer_fast(PermissionProbe::default()));
+    let from_active = apply_notify_effects(&active_files, active.timer_fast(PermissionProbe::default()));
+    (from_hidden, from_active)
+}
+
+#[test]
+fn a_hidden_rail_does_not_notify_for_the_pane_the_active_rail_sees_focused() {
+    let (from_hidden, from_active) = done_with_a_hidden_sibling(5);
+    assert!(from_hidden.is_empty(), "the hidden rail's stale focus must not ding pane 5; got {from_hidden:?}");
+    assert!(from_active.is_empty(), "the active rail suppresses its focused pane; got {from_active:?}");
+}
+
+#[test]
+fn a_hidden_rail_still_notifies_for_a_pane_nobody_is_looking_at() {
+    // Control: the same edge with pane 6 focused fires exactly once.
+    let (from_hidden, from_active) = done_with_a_hidden_sibling(6);
+    assert_eq!(from_hidden.len() + from_active.len(), 1, "one toast; got {from_hidden:?} / {from_active:?}");
+}
+
+#[test]
+fn notify_when_focused_leaves_the_shared_focus_out_of_it() {
+    let mut rt = runtime_with_config(config::Config { notify_when_focused: true, ..config() });
+    rt.tabs_changed(vec![tab(0, "a", true)]);
+    rt.radar.set_tab_panes_for_position(0, vec![pane(7)]);
+    rt.status_pipe(&payload_json(7, "done"));
+    let out = rt.timer_fast(PermissionProbe::default());
+    let notes: Vec<_> = out.effects.iter().filter(|e| matches!(e, Effect::Notify { .. })).collect();
+    assert!(
+        matches!(notes.as_slice(), [Effect::Notify { unless_focused: None, .. }]),
+        "always-notify carries no focus re-check; got {:?}",
+        out.effects
+    );
+}
+
 #[test]
 fn restored_snapshot_does_not_notify() {
     // Build a snapshot containing an already-Done command pane.
@@ -3774,9 +3860,9 @@ fn mode_runtime(show_mode: bool) -> PluginRuntime {
 #[test]
 fn mode_change_with_show_mode_off_requests_no_render() {
     let mut rt = mode_runtime(false);
-    let out = rt.mode_changed(Some("work".into()), crate::mode::Mode::Locked);
+    let out = rt.mode_changed(Some("work".into()), crate::mode::Mode::Locked, None);
     assert!(!out.render, "off: a mode change costs no repaint");
-    let out = rt.mode_changed(Some("work".into()), crate::mode::Mode::Normal);
+    let out = rt.mode_changed(Some("work".into()), crate::mode::Mode::Normal, None);
     assert!(!out.render);
     assert!(!rt.render(40, 30).contains("NORMAL"), "off: no label drawn");
 }
@@ -3785,12 +3871,12 @@ fn mode_change_with_show_mode_off_requests_no_render() {
 fn mode_change_with_show_mode_on_repaints_once_per_distinct_mode() {
     use crate::mode::Mode;
     let mut rt = mode_runtime(true);
-    let first = rt.mode_changed(Some("work".into()), Mode::Locked);
+    let first = rt.mode_changed(Some("work".into()), Mode::Locked, None);
     assert!(first.render, "the first mode is news");
     assert!(rt.render(40, 30).contains("LOCKED"));
-    let repeat = rt.mode_changed(Some("work".into()), Mode::Locked);
+    let repeat = rt.mode_changed(Some("work".into()), Mode::Locked, None);
     assert!(!repeat.render, "an identical mode is not");
-    let next = rt.mode_changed(None, Mode::Pane);
+    let next = rt.mode_changed(None, Mode::Pane, None);
     assert!(next.render, "a new mode repaints even without a session name");
     assert!(rt.render(40, 30).contains("PANE"));
 }
@@ -3800,7 +3886,7 @@ fn a_nameless_mode_update_with_show_mode_off_is_a_no_op() {
     // The production path for a `ModeUpdate` that carries no session name:
     // with the label off it must stay the no-op it was before `mode_changed`.
     let mut rt = mode_runtime(false);
-    let out = rt.mode_changed(None, crate::mode::Mode::Locked);
+    let out = rt.mode_changed(None, crate::mode::Mode::Locked, None);
     assert!(!out.render, "got {:?}", out.effects);
     assert!(out.effects.is_empty(), "got {:?}", out.effects);
 }
@@ -3814,7 +3900,7 @@ fn the_first_named_mode_update_claims_the_writer_and_paints_the_label() {
     };
     rt.config.show_mode = true;
     drive_tabs_and_panes(&mut rt);
-    let out = rt.mode_changed(Some("work".into()), crate::mode::Mode::Normal);
+    let out = rt.mode_changed(Some("work".into()), crate::mode::Mode::Normal, None);
     assert!(claims(&out), "learning the name claims the writer token, got {:?}", out.effects);
     assert!(out.render, "and the first shown mode repaints");
 }
@@ -3823,17 +3909,80 @@ fn the_first_named_mode_update_claims_the_writer_and_paints_the_label() {
 fn mode_change_on_a_hidden_rail_requests_no_render() {
     let mut rt = mode_runtime(true);
     let _ = rt.visibility_changed(false);
-    assert!(!rt.mode_changed(Some("work".into()), crate::mode::Mode::Locked).render);
+    assert!(!rt.mode_changed(Some("work".into()), crate::mode::Mode::Locked, None).render);
 }
 
 #[test]
 fn show_mode_live_toggle_repaints_and_shows_the_last_seen_mode() {
     let mut rt = mode_runtime(false);
-    let _ = rt.mode_changed(Some("work".into()), crate::mode::Mode::Scroll);
+    let _ = rt.mode_changed(Some("work".into()), crate::mode::Mode::Scroll, None);
     let on = rt.config_pipe(r#"{"show_mode":true}"#);
     assert!(on.render, "the toggle repaints");
     assert!(rt.render(40, 30).contains("SCROLL"), "the mode seen while off is shown once on");
     let off = rt.config_pipe(r#"{"show_mode":false}"#);
     assert!(off.render);
     assert!(!rt.render(40, 30).contains("SCROLL"));
+}
+
+// ── theme color sources: pane default_bg > Zellij theme palette > fallback (#85) ──
+
+fn latte() -> theme::DerivedColors {
+    theme::DerivedColors::from_theme_palette((220, 224, 232), (76, 79, 105)).unwrap()
+}
+
+#[test]
+fn theme_palette_is_used_when_no_pane_reports_colors() {
+    // Zellij 0.45 leaves every pane's default_bg null (manifests carry
+    // `theme: None`), so the ModeUpdate palette must win over the fallback.
+    let mut rt = mode_runtime(false);
+    assert_eq!(rt.theme, theme::DerivedColors::default());
+    let out = rt.mode_changed(Some("work".into()), crate::mode::Mode::Normal, Some(latte()));
+    assert!(out.render, "a new palette repaints even with show_mode off");
+    assert_eq!(rt.theme, latte());
+    let _ = rt.panes_changed(manifest_with_pane_7());
+    assert_eq!(rt.theme, latte(), "a colorless manifest keeps the palette");
+    let again = rt.mode_changed(Some("work".into()), crate::mode::Mode::Normal, Some(latte()));
+    assert!(!again.render, "an unchanged palette costs no repaint");
+}
+
+#[test]
+fn pane_reported_colors_outrank_the_theme_palette() {
+    let mut rt = mode_runtime(false);
+    let pane_colors = theme::DerivedColors::from_bg_fg((0, 0, 0), (200, 200, 200));
+    let _ = rt.panes_changed(PaneUpdate { theme: Some(pane_colors.clone()), ..manifest_with_pane_7() });
+    let _ = rt.mode_changed(Some("work".into()), crate::mode::Mode::Normal, Some(latte()));
+    assert_eq!(rt.theme, pane_colors, "OSC 10/11-reported colors are the more specific source");
+}
+
+#[test]
+fn theme_switch_to_an_unusable_palette_falls_back() {
+    // A later ModeUpdate is authoritative: switching to an 8-bit theme (the
+    // adapter hands `None`) drops the old palette rather than keeping it.
+    let mut rt = mode_runtime(false);
+    let _ = rt.mode_changed(Some("work".into()), crate::mode::Mode::Normal, Some(latte()));
+    let _ = rt.render(40, 30); // the latte frame is on screen
+    let out = rt.mode_changed(Some("work".into()), crate::mode::Mode::Normal, None);
+    assert!(out.render);
+    assert_eq!(rt.theme, theme::DerivedColors::default());
+}
+
+#[test]
+fn exit_pipe_turns_the_command_row_red_and_persists_it_for_later_tabs() {
+    let mut runtime = runtime_with_config(config());
+    runtime.radar.command_mut().on_command_changed(5, &["cargo".into(), "build".into()], true, None, 0);
+    runtime.radar.command_mut().on_timer(Tick(DEBOUNCE_TICKS), EpochSecs(0));
+    let raw = crate::exit::ExitReport { pane_id: 5, exit: 101, programs: vec!["cargo".into()] }.to_wire();
+
+    let outcome = runtime.exit_pipe(&raw);
+
+    assert!(outcome.render);
+    assert!(outcome.effects.iter().any(|effect| matches!(effect, Effect::PersistSnapshot)));
+    let mut restored = RadarState::default();
+    restored.load_snapshot(&runtime.snapshot_json(None)).expect("valid snapshot");
+    let obs = restored.command(5).unwrap();
+    assert_eq!((obs.status, obs.exit_code), (Status::Error, Some(101)));
+    // A report that matches no row is a no-op: no render, no write.
+    let stray = crate::exit::ExitReport { pane_id: 6, exit: 1, programs: vec!["make".into()] }.to_wire();
+    let outcome = runtime.exit_pipe(&stray);
+    assert!(!outcome.render && outcome.effects.is_empty());
 }

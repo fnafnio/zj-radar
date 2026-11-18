@@ -203,10 +203,29 @@ pub(crate) enum Effect {
     /// the same edge and emits this same effect, and the host layer uses the
     /// key to elect exactly one dispatcher (`SessionFiles::claim_notification`)
     /// so N visited tabs don't produce N identical toasts.
+    ///
+    /// `unless_focused` is the pane to stay quiet about if it turns out to be
+    /// the session's shared focus (`SessionFiles::shared_focus`, published by
+    /// `PublishFocus`); `None` when `notify_when_focused` is on. The runtime
+    /// already suppressed on its own `last_focused`, but a hidden rail's is
+    /// frozen at whenever its tab was last active (manifests reach the active
+    /// tab's plugins only), so without this re-check it would dispatch a toast
+    /// for the pane the user is looking at — the visible rail's suppression
+    /// loses the claim race to it.
     Notify {
         key: String,
         title: String,
         body: String,
+        unless_focused: Option<u32>,
+    },
+    /// Record this rail's focused terminal pane as the session's shared focus
+    /// (`SessionFiles::publish_focus`; `None` = no terminal focused yet).
+    /// Emitted on every `PaneUpdate`, which Zellij delivers to the active
+    /// tab's plugins only, so the file always holds the most recently active
+    /// view's focus — what every rail's `Notify` dispatch re-checks against.
+    /// The write happens only when the content changed.
+    PublishFocus {
+        pane_id: Option<u32>,
     },
     /// Publish this session's own [`Presence`] for peer rails to read —
     /// lib.rs does `files.persist_presence(unless_fresher_than, || runtime.presence_json())`.
@@ -431,7 +450,16 @@ pub(crate) struct PluginRuntime {
     pub(crate) last_render_height: usize,
     pub(crate) config: config::Config,
     pub(crate) permission: PermissionState,
+    /// The colors the renderer uses: always [`resolve_theme`](Self::resolve_theme)'s
+    /// pick of `pane_theme` > `palette_theme` > the neutral fallback.
     pub(crate) theme: theme::DerivedColors,
+    /// Colors from a pane's reported `default_bg`/`default_fg`. Sticky: a
+    /// manifest with no reporting pane leaves the last one in place.
+    pane_theme: Option<theme::DerivedColors>,
+    /// Colors from the Zellij theme palette on the latest `ModeUpdate`
+    /// (`None` = no usable truecolor palette). Each `ModeUpdate` replaces it,
+    /// so a switch to an 8-bit theme drops back to the fallback.
+    palette_theme: Option<theme::DerivedColors>,
     last_rendered: RenderedRail,
     notify_prev: BTreeMap<u32, crate::status::Status>,
     /// Cross-session peer state + the Alt+[/] cycle selection machine.
@@ -765,8 +793,9 @@ impl PluginRuntime {
         self.hidden = false; // manifests reach the active tab's plugins only (see `hidden`)
         let now = crate::clock::now_epoch_s();
         if let Some(theme) = update.theme.clone() {
-            self.theme = theme;
+            self.pane_theme = Some(theme);
         }
+        self.resolve_theme();
         // `PaneUpdate::from_raw` already dropped plugin panes, so a non-empty
         // entry for our own tab position IS a terminal neighbor. Latch only.
         self.own_tab_saw_terminal |=
@@ -774,6 +803,9 @@ impl PluginRuntime {
         let mut effects = self.presence_claim(false); // the active view (see the effect)
         self.sync_selectable(&mut effects);
         let change = self.radar.panes_changed(update, self.tick, now, self.config.naming);
+        // After the radar noted this manifest's focus, ahead of any `Notify`
+        // the projection emits for it.
+        effects.push(Effect::PublishFocus { pane_id: self.radar.last_focused() });
         self.project(effects, change, now)
     }
 
@@ -1123,10 +1155,31 @@ impl PluginRuntime {
     /// while `show_mode` is on, and the render gate drops even that when the
     /// label on screen already matches (the shown mode is in the render key),
     /// so with the option off, or on a repeat, a mode change costs nothing.
-    pub(crate) fn mode_changed(&mut self, name: Option<String>, mode: crate::mode::Mode) -> Outcome {
+    ///
+    /// `palette` is the theme-palette color source (`DerivedColors::from_theme_palette`
+    /// over `ModeInfo.style.colors`); a change in the resolved colors repaints.
+    pub(crate) fn mode_changed(
+        &mut self,
+        name: Option<String>,
+        mode: crate::mode::Mode,
+        palette: Option<theme::DerivedColors>,
+    ) -> Outcome {
         let moved = self.mode.replace(mode) != Some(mode);
-        let change = RadarChange { render: moved && self.config.show_mode, ..RadarChange::default() };
+        self.palette_theme = palette;
+        let recolored = self.resolve_theme();
+        let change = RadarChange { render: (moved && self.config.show_mode) || recolored, ..RadarChange::default() };
         self.learn_session_name(name, change)
+    }
+
+    /// Recompute [`theme`](Self::theme) from its sources: pane-reported colors
+    /// win, then the Zellij theme palette, then the neutral fallback (issue
+    /// #85: Zellij leaves pane colors `null` unless a program sends OSC 10/11).
+    /// Returns whether the colors changed.
+    fn resolve_theme(&mut self) -> bool {
+        let next = self.pane_theme.clone().or_else(|| self.palette_theme.clone()).unwrap_or_default();
+        let moved = next != self.theme;
+        self.theme = next;
+        moved
     }
 
     /// The mode the footer draws: the latest one, only while `show_mode` is
@@ -1370,6 +1423,14 @@ impl PluginRuntime {
     pub(crate) fn status_pipe(&mut self, raw: &str) -> Outcome {
         let now = crate::clock::now_epoch_s();
         let Some(change) = self.radar.status_pipe(raw, self.tick, now, self.config.naming) else {
+            return Outcome::none();
+        };
+        self.project(vec![], change, now)
+    }
+
+    pub(crate) fn exit_pipe(&mut self, raw: &str) -> Outcome {
+        let now = crate::clock::now_epoch_s();
+        let Some(change) = self.radar.exit_pipe(raw, self.tick, now) else {
             return Outcome::none();
         };
         self.project(vec![], change, now)
@@ -1699,9 +1760,15 @@ impl PluginRuntime {
         let focused = self.radar.last_focused();
         let notes = crate::notify_rules::diff(&self.notify_prev, &views, focused, &self.config);
         self.notify_prev = crate::notify_rules::status_map(&views);
+        let suppress_focused = !self.config.notify_when_focused;
         notes
             .into_iter()
-            .map(|n| Effect::Notify { key: crate::notify_rules::claim_key(&n), title: n.title, body: n.body })
+            .map(|n| Effect::Notify {
+                key: crate::notify_rules::claim_key(&n),
+                unless_focused: suppress_focused.then_some(n.pane_id),
+                title: n.title,
+                body: n.body,
+            })
             .collect()
     }
 

@@ -26,7 +26,7 @@
 
 // Re-export the shared core so the plugin glue and modules keep addressing these
 // as `crate::status`, `crate::payload`, … with no per-reference churn.
-pub(crate) use zj_radar_core::{command, kind, observation, payload, status, task};
+pub(crate) use zj_radar_core::{command, exit, kind, observation, payload, status, task};
 // `pipe` is consumed only by the wasm glue (`Effect::BroadcastStatus`), which
 // is cfg'd off host builds — an unconditional import would warn there.
 #[cfg(target_arch = "wasm32")]
@@ -84,6 +84,8 @@ const PIPE_NAME: &str = payload::STATUS_PIPE_NAME;
 const CONFIG_PIPE: &str = config::CONFIG_PIPE;
 #[cfg(target_arch = "wasm32")]
 const CMD_PIPE: &str = control::CMD_PIPE;
+#[cfg(target_arch = "wasm32")]
+const EXIT_PIPE: &str = exit::EXIT_PIPE_NAME;
 
 /// Zellij's `InputMode` → the host-testable `mode::Mode` mirror. Exhaustive
 /// on purpose: a mode added upstream fails this build instead of rendering
@@ -106,6 +108,21 @@ fn input_mode(mode: InputMode) -> mode::Mode {
         InputMode::Prompt => mode::Mode::Prompt,
         InputMode::Tmux => mode::Mode::Tmux,
     }
+}
+
+/// The Zellij theme palette's color source: `text_unselected` background/base
+/// when both are truecolor. Pure field copy; the contrast policy lives in the
+/// host-tested `theme::DerivedColors::from_theme_palette`. 8-bit entries (the
+/// built-in default theme, `ansi`) yield `None`: their RGB is the terminal's
+/// own palette, which the plugin cannot see.
+#[cfg(target_arch = "wasm32")]
+fn theme_palette(colors: &Styling) -> Option<theme::DerivedColors> {
+    let rgb = |c: PaletteColor| match c {
+        PaletteColor::Rgb(rgb) => Some(rgb),
+        PaletteColor::EightBit(_) => None,
+    };
+    let text = &colors.text_unselected;
+    theme::DerivedColors::from_theme_palette(rgb(text.background)?, rgb(text.base)?)
 }
 
 #[derive(Default)]
@@ -236,16 +253,20 @@ impl State {
                 }
                 Effect::ResolveCwd { pane_ids } => self.resolve_cwd(pane_ids),
                 Effect::CloseSelf => close_self(),
-                Effect::Notify { key, title, body } => {
+                Effect::Notify { key, title, body, unless_focused } => {
                     // Every per-tab instance emits this same effect for the
                     // same event; the shared claim file elects exactly one
-                    // dispatcher so N visited tabs ≠ N identical toasts.
-                    if self.session_files.claim_notification(&key) {
+                    // dispatcher so N visited tabs ≠ N identical toasts. A
+                    // hidden rail's own focus is stale, so first re-check the
+                    // focus the active rail published (see the effect).
+                    let focused = unless_focused.is_some_and(|id| self.session_files.shared_focus() == Some(id));
+                    if !focused && self.session_files.claim_notification(&key) {
                         let argv = crate::notify_rules::notify_command(self.runtime.notify_command(), &title, &body);
                         let args: Vec<&str> = argv.iter().map(String::as_str).collect();
                         run_command(&args, std::collections::BTreeMap::new());
                     }
                 }
+                Effect::PublishFocus { pane_id } => self.session_files.publish_focus(pane_id),
                 Effect::PersistPresence { .. } if presence_republished => {}
                 Effect::PersistPresence { unless_fresher_than } => {
                     self.session_files.persist_presence(unless_fresher_than, runtime::PRESENCE_RESCUE_AFTER, || {
@@ -483,7 +504,8 @@ impl ZellijPlugin for State {
                 self.handle_outcome(outcome)
             }
             Event::ModeUpdate(mode_info) => {
-                let outcome = self.runtime.mode_changed(mode_info.session_name, input_mode(mode_info.mode));
+                let palette = theme_palette(&mode_info.style.colors);
+                let outcome = self.runtime.mode_changed(mode_info.session_name, input_mode(mode_info.mode), palette);
                 self.handle_outcome(outcome)
             }
             Event::Visible(visible) => {
@@ -514,6 +536,7 @@ impl ZellijPlugin for State {
             PIPE_NAME => self.runtime.status_pipe(raw),
             CONFIG_PIPE => self.runtime.config_pipe(raw),
             CMD_PIPE => self.runtime.control_pipe(raw),
+            EXIT_PIPE => self.runtime.exit_pipe(raw),
             _ => return false,
         };
         self.handle_outcome(outcome)
