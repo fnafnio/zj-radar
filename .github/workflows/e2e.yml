@@ -41,7 +41,7 @@ jobs:
       contents: read
       issues: write   # nightly-failure-issue (scheduled runs only)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # on a PR: the merge commit and its parents, for the diff below
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
@@ -64,12 +64,12 @@ jobs:
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo "::notice::E2E skipped: this PR changes nothing the live suite exercises"
           fi
-      - uses: cachix/install-nix-action@v30
+      - uses: cachix/install-nix-action@08dcb3a5e62fa31e2da3d490afc4176ef55ecd72 # v30
         if: steps.scope.outputs.run == 'true'
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
-      - uses: nix-community/cache-nix-action@v7
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         if: steps.scope.outputs.run == 'true'
         with:
           primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.lock', 'Cargo.lock') }}
